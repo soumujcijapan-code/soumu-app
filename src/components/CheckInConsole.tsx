@@ -5,6 +5,7 @@ import { Users, FileText, Gift, Edit2, Check, X, RotateCcw, Trash2 } from 'lucid
 import { YomiageList } from './YomiageList';
 import { OmiyageList } from './OmiyageList';
 import { SeatMap } from './SeatMap';
+import { compareAttendees, isZoom, isPseudoSeat, seatLabel } from '../attendeeOrder';
 
 interface Props {
   activeMeeting: Meeting | null;
@@ -21,14 +22,6 @@ type EnrichedParticipant = Participant & {
   assigned_seat: string | null;
 };
 
-// 座席番号を数値として比較する（文字列比較だと "10" が "2" より前に来てしまうため）
-const compareSeats = (a: string, b: string): number => {
-  const numA = parseInt(a, 10);
-  const numB = parseInt(b, 10);
-  if (!isNaN(numA) && !isNaN(numB)) return numA - numB;
-  return a.localeCompare(b);
-};
-
 export const CheckInConsole: React.FC<Props> = ({ activeMeeting, activeYear }) => {
   // 1. ÉTATS GLOBAUX
   const [roster, setRoster] = useState<Participant[]>([]);
@@ -42,7 +35,7 @@ export const CheckInConsole: React.FC<Props> = ({ activeMeeting, activeYear }) =
   const [searchInput, setSearchInput] = useState('');
   const [appliedSearch, setAppliedSearch] = useState('');
   const [selectedParticipant, setSelectedParticipant] = useState<EnrichedParticipant | null>(null);
-  const [checkinResult, setCheckinResult] = useState<{ name: string; lom: string; mode: '現地' | 'ZOOM'; seat: string } | null>(null);
+  const [checkinResult, setCheckinResult] = useState<{ name: string; lom: string; mode: '現地' | 'ZOOM'; seat: string | null } | null>(null);
   const [mode, setMode] = useState<'現地' | 'ZOOM'>('現地');
   const [specificSeatInput, setSpecificSeatInput] = useState('');
   const [hasOmiyage, setHasOmiyage] = useState(false);
@@ -237,25 +230,12 @@ export const CheckInConsole: React.FC<Props> = ({ activeMeeting, activeYear }) =
     }).slice(0, 5);
   }, [omiSearch, rosterWithAttendance]);
 
-  // --- DOUBLE TRI HYBRIDE : PRÉSÉANCE DU LOM + ALIGNEMENT DES SIÈGES (NUMÉRIQUE) ---
+  // --- TRI : 現地 → ZOOM, puis PRÉSÉANCE DU LOM + SIÈGES (NUMÉRIQUE) ---
+  // Même ordre que le 読み上げ表 (voir attendeeOrder.ts) : la liste imprimée et l'écran sont identiques.
   const checkedInMembers = useMemo(() => {
     return rosterWithAttendance
       .filter(p => p.checked_in)
-      .sort((a, b) => {
-        const seatA = (a.assigned_seat || 'ZZZ').toUpperCase();
-        const seatB = (b.assigned_seat || 'ZZZ').toUpperCase();
-
-        if (seatA === 'DISTANCIEL' && seatB !== 'DISTANCIEL') return 1;
-        if (seatB === 'DISTANCIEL' && seatA !== 'DISTANCIEL') return -1;
-
-        const priorA = a.loms?.sort_priority ?? 50;
-        const priorB = b.loms?.sort_priority ?? 50;
-        if (priorA !== priorB) {
-          return priorA - priorB;
-        }
-
-        return compareSeats(seatA, seatB);
-      });
+      .sort(compareAttendees);
   }, [rosterWithAttendance]);
 
   // Filtre d'affichage pour l'onglet Kanri uniquement (recherche parmi les présents).
@@ -274,7 +254,9 @@ export const CheckInConsole: React.FC<Props> = ({ activeMeeting, activeYear }) =
     setSelectedParticipant(p);
     setMode(p.participation_mode === 'ZOOM' ? 'ZOOM' : '現地');
     setHasOmiyage(p.has_omiyage);
-    setSpecificSeatInput(p.assigned_seat || '');
+    // ZOOM参加だった人（座席なし／旧データの「Distanciel」）は座席を引き継がない。
+    // そうしないと、現地に切り替えたときに「ZOOM」が座席番号として登録されてしまう。
+    setSpecificSeatInput(isZoom(p.participation_mode) || isPseudoSeat(p.assigned_seat) ? '' : (p.assigned_seat || ''));
     setEditLastName(p.last_name);
     setEditFirstName(p.first_name);
     setEditLastNameKana(p.last_name_kana || '');
@@ -288,9 +270,12 @@ export const CheckInConsole: React.FC<Props> = ({ activeMeeting, activeYear }) =
 
     const isSeatedMeeting = activeMeeting.seating_strategy === 'KYOTO_FIXED' || activeMeeting.seating_strategy === 'SUMMER_CON';
 
-    let finalSeat: string;
+    let finalSeat: string | null;
     if (mode === 'ZOOM') {
-      finalSeat = 'Distanciel';
+      // ZOOM参加者は座席を持たない（null）。座席欄に文字を入れると、座席の一意制約
+      // （meeting_id, assigned_seat）のせいで2人目のZOOM参加者が登録できなくなるため。
+      // 画面・印刷では participation_mode を見て「ZOOM」と表示する。
+      finalSeat = null;
     } else if (isSeatedMeeting && specificSeatInput.trim()) {
       // 事前にトポロジーで確保されていた座席（LOM名／ブロック確保）はそのまま使う。
       finalSeat = specificSeatInput.trim().toUpperCase();
@@ -421,7 +406,12 @@ export const CheckInConsole: React.FC<Props> = ({ activeMeeting, activeYear }) =
 
     const attendancePayload: Record<string, any> = {};
     if (participation_mode !== undefined) attendancePayload.participation_mode = participation_mode;
-    if (assigned_seat !== undefined) attendancePayload.assigned_seat = assigned_seat;
+    if (isZoom(participation_mode)) {
+      // ZOOMに変更した場合は座席を空ける（他の人が使えるように）
+      attendancePayload.assigned_seat = null;
+    } else if (assigned_seat !== undefined) {
+      attendancePayload.assigned_seat = isPseudoSeat(assigned_seat) ? null : (assigned_seat?.trim() || null);
+    }
     if (has_omiyage !== undefined) {
       attendancePayload.has_omiyage = has_omiyage;
       attendancePayload.omiyage_shop = has_omiyage ? (omiyage_shop || null) : null;
@@ -708,7 +698,7 @@ export const CheckInConsole: React.FC<Props> = ({ activeMeeting, activeYear }) =
                 <button key={c.id} onClick={() => handleSelect(c)} style={{ width: '100%', padding: '12px', borderRadius: '8px', textAlign: 'left', cursor: 'pointer', border: selectedParticipant?.id === c.id ? '2px solid #00A3E0' : '1px solid #e2e8f0', backgroundColor: selectedParticipant?.id === c.id ? '#f0f9ff' : '#fff' }}>
                   <span style={{ fontSize: '10px', display: 'block', color: '#64748b', fontWeight: 'bold' }}>{c.loms?.name} — {c.auth_id}</span>
                   <strong style={{ fontSize: '15px', color: '#0B1F3A' }}>{c.last_name} {c.first_name}</strong>
-                  {c.checked_in && <span style={{ float: 'right', fontSize: '10px', backgroundColor: '#dcfce7', color: '#16a34a', padding: '2px 6px', borderRadius: '4px', fontWeight: 'bold' }}>{c.assigned_seat}</span>}
+                  {c.checked_in && <span style={{ float: 'right', fontSize: '10px', backgroundColor: isZoom(c.participation_mode) ? '#e0f2fe' : '#dcfce7', color: isZoom(c.participation_mode) ? '#0369a1' : '#16a34a', padding: '2px 6px', borderRadius: '4px', fontWeight: 'bold' }}>{seatLabel(c)}</span>}
                 </button>
               ))}
             </div>
@@ -746,7 +736,7 @@ export const CheckInConsole: React.FC<Props> = ({ activeMeeting, activeYear }) =
                   <label style={labelStyle}>参加形式</label>
                   <div style={{ display: 'flex', gap: '8px' }}>
                     <button type="button" onClick={() => setMode('現地')} style={{ flex: 1, padding: '8px', borderRadius: '8px', border: mode === '現地' ? '2px solid #10b981' : '1px solid #cbd5e1', fontWeight: 'bold', backgroundColor: mode === '現地' ? '#f0fdf4' : '#fff', color: mode === '現地' ? '#16a34a' : '#475569' }}>現地</button>
-                    <button type="button" onClick={() => setMode('ZOOM')} style={{ flex: 1, padding: '8px', borderRadius: '8px', border: mode === 'ZOOM' ? '2px solid #00A3E0' : '1px solid #cbd5e1', fontWeight: 'bold', backgroundColor: mode === 'ZOOM' ? '#f0f9ff' : '#fff', color: mode === 'ZOOM' ? '#00A3E0' : '#475569' }}>Zoom</button>
+                    <button type="button" onClick={() => setMode('ZOOM')} style={{ flex: 1, padding: '8px', borderRadius: '8px', border: mode === 'ZOOM' ? '2px solid #00A3E0' : '1px solid #cbd5e1', fontWeight: 'bold', backgroundColor: mode === 'ZOOM' ? '#f0f9ff' : '#fff', color: mode === 'ZOOM' ? '#00A3E0' : '#475569' }}>ZOOM</button>
                   </div>
                   {isSeatedMeeting && mode === '現地' && (
                     <p style={{ fontSize: '11px', margin: '10px 0 0 0', color: '#64748b' }}>
@@ -826,15 +816,19 @@ export const CheckInConsole: React.FC<Props> = ({ activeMeeting, activeYear }) =
                         {isEditing ? (
                           <select style={{...inputStyle, padding: '4px'}} value={supervisionForm.participation_mode} onChange={e=>setSupervisionForm({...supervisionForm, participation_mode: e.target.value as any})}>
                             <option value="現地">現地</option>
-                            <option value="ZOOM">Zoom</option>
+                            <option value="ZOOM">ZOOM</option>
                           </select>
-                        ) : (p.participation_mode === 'ZOOM' ? 'Zoom' : '現地')}
+                        ) : (p.participation_mode === 'ZOOM' ? 'ZOOM' : '現地')}
                       </td>
                       <td style={{ padding: '12px' }}>
                         {isEditing ? (
-                          <input style={{...inputStyle, padding: '4px', borderColor: '#38bdf8'}} value={supervisionForm.assigned_seat||''} onChange={e=>setSupervisionForm({...supervisionForm, assigned_seat: e.target.value})} />
+                          isZoom(supervisionForm.participation_mode) ? (
+                            <span style={{ backgroundColor: '#e0f2fe', color: '#0369a1', padding: '4px 8px', borderRadius: '4px', fontWeight: 'bold' }}>ZOOM</span>
+                          ) : (
+                            <input style={{...inputStyle, padding: '4px', borderColor: '#38bdf8'}} value={isPseudoSeat(supervisionForm.assigned_seat) ? '' : (supervisionForm.assigned_seat||'')} onChange={e=>setSupervisionForm({...supervisionForm, assigned_seat: e.target.value})} />
+                          )
                         ) : (
-                          <span style={{ backgroundColor: '#dcfce7', color: '#16a34a', padding: '4px 8px', borderRadius: '4px', fontWeight: 'bold' }}>{p.assigned_seat}</span>
+                          <span style={{ backgroundColor: isZoom(p.participation_mode) ? '#e0f2fe' : '#dcfce7', color: isZoom(p.participation_mode) ? '#0369a1' : '#16a34a', padding: '4px 8px', borderRadius: '4px', fontWeight: 'bold' }}>{seatLabel(p)}</span>
                         )}
                       </td>
                       <td style={{ padding: '12px', textAlign: 'center', fontSize: '16px' }}>
@@ -1029,9 +1023,9 @@ export const CheckInConsole: React.FC<Props> = ({ activeMeeting, activeYear }) =
 
             {checkinResult.mode === 'ZOOM' ? (
               <div style={{ padding: '16px', borderRadius: '10px', backgroundColor: '#f0f9ff', color: '#0369a1', fontWeight: 900, fontSize: '16px' }}>
-                Zoom参加
+                ZOOM参加
               </div>
-            ) : checkinResult.seat && checkinResult.seat !== 'Distanciel' ? (
+            ) : checkinResult.seat ? (
               <div>
                 <div style={{ fontSize: '11px', color: '#64748b', marginBottom: '6px' }}>座席番号</div>
                 <div style={{ padding: '18px', borderRadius: '12px', backgroundColor: '#0B1F3A', color: '#F5C842', fontWeight: 900, fontSize: '32px', letterSpacing: '1px' }}>
