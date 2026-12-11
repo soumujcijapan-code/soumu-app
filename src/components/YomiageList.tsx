@@ -10,6 +10,13 @@ interface Props {
 
 interface AttendeeRow extends Participant {
   assigned_seat: string | null;
+  is_online: boolean;
+}
+
+interface AttendanceRow {
+  participant_id: string;
+  assigned_seat: string | null;
+  is_online: boolean | null;
 }
 
 // 座席番号を数値として比較する（文字列比較だと "10" が "2" より前に来てしまうため）
@@ -38,11 +45,11 @@ export const YomiageList: React.FC<Props> = ({ activeMeeting, activeYear }) => {
       return;
     }
 
-    // 2. この会議で受付済み（checked_in）の参加者IDと座席を取得
-    //    checked_in / 座席 / 会議との紐付けは attendances テーブルで管理されている。
+    // 2. この会議で受付済み（checked_in）の参加者ID・座席・参加形態を取得
+    //    checked_in / 座席 / 参加形態（is_online）/ 会議との紐付けは attendances テーブルで管理されている。
     const { data: attData, error: aError } = await supabase
       .from('attendances')
-      .select('participant_id, assigned_seat')
+      .select('participant_id, assigned_seat, is_online')
       .eq('meeting_id', activeMeeting.id)
       .eq('checked_in', true);
 
@@ -52,17 +59,35 @@ export const YomiageList: React.FC<Props> = ({ activeMeeting, activeYear }) => {
       return;
     }
 
-    const seatMap = new Map((attData || []).map(a => [a.participant_id, a.assigned_seat as string | null]));
+    const attMap = new Map(
+      ((attData || []) as AttendanceRow[]).map(a => [a.participant_id, a])
+    );
 
-    // 3. 席次順（LOMの優先順位 → 座席番号）に並び替え
+    // 3. 並び順
+    //    ① 会場参加 → オンライン参加（席次設定に関係なく、会場参加を必ず先に読み上げる）
+    //    ② 同じ参加形態の中では従来どおり：LOMの席次 → 座席番号
+    //    ③ 座席がない場合（オンライン参加など）も毎回同じ順になるよう、LOMのふりがなで固定
     const checkedInParticipants = (participantsData as any[])
-      .filter(p => seatMap.has(p.id))
-      .map(p => ({ ...p, assigned_seat: seatMap.get(p.id) || null }))
+      .filter(p => attMap.has(p.id))
+      .map(p => {
+        const att = attMap.get(p.id)!;
+        return {
+          ...p,
+          assigned_seat: att.assigned_seat ?? null,
+          is_online: !!att.is_online,
+        };
+      })
       .sort((a, b) => {
+        if (a.is_online !== b.is_online) return a.is_online ? 1 : -1;
+
         const priorA = a.loms?.sort_priority ?? 50;
         const priorB = b.loms?.sort_priority ?? 50;
         if (priorA !== priorB) return priorA - priorB;
-        return compareSeats(a.assigned_seat, b.assigned_seat);
+
+        const seatCmp = compareSeats(a.assigned_seat, b.assigned_seat);
+        if (seatCmp !== 0) return seatCmp;
+
+        return (a.loms?.name_kana || '').localeCompare(b.loms?.name_kana || '', 'ja');
       });
 
     setAttendees(checkedInParticipants as AttendeeRow[]);
@@ -73,7 +98,7 @@ export const YomiageList: React.FC<Props> = ({ activeMeeting, activeYear }) => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeMeeting, activeYear]);
 
-  // 他の受付端末での変更（新しい受付・取消など）をリアルタイムで反映する
+  // 他の受付端末での変更（新しい受付・取消・参加形態の変更など）をリアルタイムで反映する
   useEffect(() => {
     if (!activeMeeting) return;
     let debounceTimer: ReturnType<typeof setTimeout> | null = null;
@@ -99,6 +124,7 @@ export const YomiageList: React.FC<Props> = ({ activeMeeting, activeYear }) => {
     }
     const XLSX = await import('xlsx');
     const rows = attendees.map(p => ({
+      '参加形態': p.is_online ? 'オンライン' : '会場',
       'LOM': p.loms?.name || '',
       'LOMふりがな': p.loms?.name_kana || '',
       '氏': p.last_name,
@@ -108,7 +134,7 @@ export const YomiageList: React.FC<Props> = ({ activeMeeting, activeYear }) => {
       '座席': p.assigned_seat || '',
     }));
     const worksheet = XLSX.utils.json_to_sheet(rows);
-    worksheet['!cols'] = [{ wch: 22 }, { wch: 16 }, { wch: 10 }, { wch: 10 }, { wch: 12 }, { wch: 12 }, { wch: 8 }];
+    worksheet['!cols'] = [{ wch: 10 }, { wch: 22 }, { wch: 16 }, { wch: 10 }, { wch: 10 }, { wch: 12 }, { wch: 12 }, { wch: 8 }];
     const workbook = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(workbook, worksheet, '読み上げ表');
     const dateStr = new Date().toISOString().slice(0, 10);
