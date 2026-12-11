@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { supabase } from '../supabaseClient';
 import type { Meeting, Participant } from '../types';
 import { Download } from 'lucide-react';
+import { compareAttendees, isZoom, seatLabel } from '../attendeeOrder';
 
 interface Props {
   activeMeeting: Meeting | null;
@@ -10,22 +11,14 @@ interface Props {
 
 interface AttendeeRow extends Participant {
   assigned_seat: string | null;
-  is_online: boolean;
+  participation_mode: '現地' | 'ZOOM';
 }
 
 interface AttendanceRow {
   participant_id: string;
   assigned_seat: string | null;
-  is_online: boolean | null;
+  participation_mode: string | null;
 }
-
-// 座席番号を数値として比較する（文字列比較だと "10" が "2" より前に来てしまうため）
-const compareSeats = (a: string | null, b: string | null): number => {
-  const numA = a ? parseInt(a, 10) : NaN;
-  const numB = b ? parseInt(b, 10) : NaN;
-  if (!isNaN(numA) && !isNaN(numB)) return numA - numB;
-  return (a || '').localeCompare(b || '');
-};
 
 export const YomiageList: React.FC<Props> = ({ activeMeeting, activeYear }) => {
   const [attendees, setAttendees] = useState<AttendeeRow[]>([]);
@@ -45,11 +38,12 @@ export const YomiageList: React.FC<Props> = ({ activeMeeting, activeYear }) => {
       return;
     }
 
-    // 2. この会議で受付済み（checked_in）の参加者ID・座席・参加形態を取得
-    //    checked_in / 座席 / 参加形態（is_online）/ 会議との紐付けは attendances テーブルで管理されている。
+    // 2. この会議で受付済み（checked_in）の参加者ID・座席・参加形式を取得
+    //    checked_in / 座席 / 参加形式（participation_mode：現地 or ZOOM）/ 会議との紐付けは
+    //    attendances テーブルで管理されている。
     const { data: attData, error: aError } = await supabase
       .from('attendances')
-      .select('participant_id, assigned_seat, is_online')
+      .select('participant_id, assigned_seat, participation_mode')
       .eq('meeting_id', activeMeeting.id)
       .eq('checked_in', true);
 
@@ -63,10 +57,8 @@ export const YomiageList: React.FC<Props> = ({ activeMeeting, activeYear }) => {
       ((attData || []) as AttendanceRow[]).map(a => [a.participant_id, a])
     );
 
-    // 3. 並び順
-    //    ① 会場参加 → オンライン参加（席次設定に関係なく、会場参加を必ず先に読み上げる）
-    //    ② 同じ参加形態の中では従来どおり：LOMの席次 → 座席番号
-    //    ③ 座席がない場合（オンライン参加など）も毎回同じ順になるよう、LOMのふりがなで固定
+    // 3. 並び順：現地参加 → ZOOM参加（席次設定に関係なく現地が先）。
+    //    同じ参加形式の中では LOMの席次 → 座席番号（詳細は attendeeOrder.ts）
     const checkedInParticipants = (participantsData as any[])
       .filter(p => attMap.has(p.id))
       .map(p => {
@@ -74,21 +66,10 @@ export const YomiageList: React.FC<Props> = ({ activeMeeting, activeYear }) => {
         return {
           ...p,
           assigned_seat: att.assigned_seat ?? null,
-          is_online: !!att.is_online,
+          participation_mode: isZoom(att.participation_mode) ? 'ZOOM' : '現地',
         };
       })
-      .sort((a, b) => {
-        if (a.is_online !== b.is_online) return a.is_online ? 1 : -1;
-
-        const priorA = a.loms?.sort_priority ?? 50;
-        const priorB = b.loms?.sort_priority ?? 50;
-        if (priorA !== priorB) return priorA - priorB;
-
-        const seatCmp = compareSeats(a.assigned_seat, b.assigned_seat);
-        if (seatCmp !== 0) return seatCmp;
-
-        return (a.loms?.name_kana || '').localeCompare(b.loms?.name_kana || '', 'ja');
-      });
+      .sort(compareAttendees);
 
     setAttendees(checkedInParticipants as AttendeeRow[]);
   };
@@ -98,7 +79,7 @@ export const YomiageList: React.FC<Props> = ({ activeMeeting, activeYear }) => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeMeeting, activeYear]);
 
-  // 他の受付端末での変更（新しい受付・取消・参加形態の変更など）をリアルタイムで反映する
+  // 他の受付端末での変更（新しい受付・取消・参加形式の変更など）をリアルタイムで反映する
   useEffect(() => {
     if (!activeMeeting) return;
     let debounceTimer: ReturnType<typeof setTimeout> | null = null;
@@ -124,17 +105,17 @@ export const YomiageList: React.FC<Props> = ({ activeMeeting, activeYear }) => {
     }
     const XLSX = await import('xlsx');
     const rows = attendees.map(p => ({
-      '参加形態': p.is_online ? 'オンライン' : '会場',
+      '参加形式': isZoom(p.participation_mode) ? 'ZOOM' : '現地',
       'LOM': p.loms?.name || '',
       'LOMふりがな': p.loms?.name_kana || '',
       '氏': p.last_name,
       '名': p.first_name,
       '氏（ふりがな）': p.last_name_kana,
       '名（ふりがな）': p.first_name_kana,
-      '座席': p.assigned_seat || '',
+      '座席': seatLabel(p) === '—' ? '' : seatLabel(p),
     }));
     const worksheet = XLSX.utils.json_to_sheet(rows);
-    worksheet['!cols'] = [{ wch: 10 }, { wch: 22 }, { wch: 16 }, { wch: 10 }, { wch: 10 }, { wch: 12 }, { wch: 12 }, { wch: 8 }];
+    worksheet['!cols'] = [{ wch: 8 }, { wch: 22 }, { wch: 16 }, { wch: 10 }, { wch: 10 }, { wch: 12 }, { wch: 12 }, { wch: 8 }];
     const workbook = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(workbook, worksheet, '読み上げ表');
     const dateStr = new Date().toISOString().slice(0, 10);
